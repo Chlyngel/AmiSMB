@@ -2,6 +2,8 @@
 
 A standalone **Motorola 68000 AmigaOS 2.04+ SMB 2/3 Share Mounter** (`-noixemul`) with a native **Workbench GadTools GUI**, **live minimized connection telemetry**, **AmigaShell CLI**, and an **embedded AmigaDOS filesystem handler** — no separate `L:` handler file or external crypto library required.
 
+**Hardware Verified:** Tested and verified on real Amiga hardware (**Amiga 4000 + MNT ZZ9000**) and **Synology NAS**.
+
 ## Highlights
 
 - **Modern SMB 2/3 Protocol Support (Zero SMB1 Required)**:
