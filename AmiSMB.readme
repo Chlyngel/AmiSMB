@@ -1,0 +1,51 @@
+Short:        Standalone SMB 2/3 share mounter for AmigaOS
+Type:         comm/net
+Architecture: m68k-amigaos >= 2.0.4
+Version:      1.0
+Author:       AmiSMB
+
+AmiSMB is a standalone AmigaOS 68000 executable that lets you add SMB 2/3
+shares (server, port, share name, domain, username, password, guest,
+read-only, auto-mount) and mount them directly as AmigaDOS drives (e.g. SMB0:).
+
+No separate L: handler file is required. Each mounted share runs inside a
+lightweight background AmigaDOS Process with its own bsdsocket.library base
+and registers both a DOS Device (SMB0:) and Volume on Workbench.
+
+Supported Protocols & Crypto (zero external dependencies):
+- SMB 2.0.2, SMB 2.1, SMB 3.0, SMB 3.0.2, and SMB 3.1.1
+- Direct TCP transport (port 445) via bsdsocket.library v4+
+- SPNEGO + NTLMSSP (NTLMv2) authentication, plus Guest / Anonymous login
+- Packet signing: HMAC-SHA256 (SMB 2.x) and AES-128-CMAC with SP800-108 KDF
+  (SMB 3.x), including SMB 3.1.1 SHA-512 preauth integrity hashing
+
+Supported AmigaDOS Operations:
+- Browse available shares on a server via IPC$ DCE/RPC SRVSVC (Browse button)
+- Browse directories (Dir, List, Workbench windows)
+- Read, write, seek, truncate, create, delete, rename files & folders
+- Live disk space info (Info / Workbench free space)
+- Read-only mode and auto-mount on startup
+- Minimize button: collapses the GUI into a compact live stats monitor showing
+  active connections, SMB dialect, RX/TX bytes, open files, locks, DOS ops,
+  and connection uptime (with an Expand button to restore the full UI)
+
+Requirements:
+- AmigaOS 2.04+ (Kickstart 37+)
+- 68000 or higher CPU
+- TCP/IP stack providing bsdsocket.library v4+ (Roadshow, AmiTCP, MiamiDX,
+  or WinUAE/Amiberry bsdsocket.library)
+
+Usage:
+  GUI (Workbench or Shell):
+    AmiSMB
+
+  CLI options:
+    AmiSMB LIST
+    AmiSMB CONFIG=S:AmiSMB.cfg LIST
+    AmiSMB TEST=SMB0
+
+Configuration:
+  Shares are saved to ENVARC:AmiSMB.cfg in simple INI format.
+  NOTE: Passwords stored in ENVARC:AmiSMB.cfg are saved as plain text
+  because AmigaOS has no system keychain. Leave the password empty or use
+  Guest login if you do not want credentials stored on disk.
