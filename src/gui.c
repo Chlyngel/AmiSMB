@@ -10,12 +10,14 @@
 #include <proto/intuition.h>
 #include <proto/gadtools.h>
 #include <proto/graphics.h>
+#include <proto/commodities.h>
 #include <exec/lists.h>
 #include <exec/nodes.h>
 #include <exec/memory.h>
 #include <intuition/intuition.h>
 #include <intuition/gadgetclass.h>
 #include <libraries/gadtools.h>
+#include <libraries/commodities.h>
 
 #include <string.h>
 #include <stdio.h>
@@ -39,6 +41,8 @@ enum {
     GID_CHK_GUEST,
     GID_CHK_RO,
     GID_CHK_AUTO,
+    GID_STR_HOTKEY,
+    GID_BTN_HIDE,
     GID_BTN_TEST,
     GID_BTN_MOUNT,
     GID_BTN_UNMOUNT,
@@ -46,10 +50,18 @@ enum {
     GID_BTN_MINIMIZE,
     /* Minimized stats mode gadgets */
     GID_MIN_SUMMARY,
+    GID_MIN_HIDE,
     GID_MIN_EXPAND,
     GID_MIN_LIST,
     GID_MIN_DETAIL
 };
+
+#define EVT_HOTKEY 1L
+
+extern struct Library *CxBase;
+static struct MsgPort *g_cx_port = NULL;
+static CxObj *g_cx_broker = NULL;
+static CxObj *g_cx_filter = NULL;
 
 typedef struct {
     struct Node node;
@@ -83,6 +95,8 @@ typedef struct {
     struct Gadget *g_guest;
     struct Gadget *g_ro;
     struct Gadget *g_auto;
+    struct Gadget *g_hotkey;
+    struct Gadget *g_hide;
     struct Gadget *g_mount;
     struct Gadget *g_unmount;
     struct Gadget *g_status;
@@ -111,6 +125,94 @@ typedef struct {
 } gui_ctx_t;
 
 static struct TextAttr g_topaz8 = { (STRPTR)"topaz.font", 8, FS_NORMAL, FPF_ROMFONT };
+
+static int cx_set_hotkey_filter(const char *hk)
+{
+    const char *key = (hk && hk[0]) ? hk : AMISMB_DEFAULT_HOTKEY;
+    if (!CxBase || !g_cx_broker || !g_cx_port) return -1;
+
+    if (!g_cx_filter) {
+        CxObj *flt = CxFilter((STRPTR)key);
+        if (!flt) return -1;
+        CxObj *snd = CxSender(g_cx_port, EVT_HOTKEY);
+        CxObj *trn = CxTranslate(NULL);
+        if (!snd || !trn) {
+            DeleteCxObjAll(flt);
+            if (snd) DeleteCxObjAll(snd);
+            if (trn) DeleteCxObjAll(trn);
+            return -1;
+        }
+        AttachCxObj(flt, snd);
+        AttachCxObj(flt, trn);
+        if (CxObjError(flt) != 0) {
+            DeleteCxObjAll(flt);
+            return -1;
+        }
+        AttachCxObj(g_cx_broker, flt);
+        g_cx_filter = flt;
+        return 0;
+    }
+
+    ClearCxObjError(g_cx_filter);
+    SetFilter(g_cx_filter, (CONST_STRPTR)key);
+    return (CxObjError(g_cx_filter) == 0) ? 0 : -1;
+}
+
+int gui_cx_init(const char *hotkey, int *is_duplicate)
+{
+    struct NewBroker nb;
+    LONG err = 0;
+
+    if (is_duplicate) *is_duplicate = 0;
+    if (!CxBase) return -1;
+
+    g_cx_port = CreateMsgPort();
+    if (!g_cx_port) return -1;
+
+    memset(&nb, 0, sizeof(nb));
+    nb.nb_Version = NB_VERSION;
+    nb.nb_Name = (STRPTR)"AmiSMB";
+    nb.nb_Title = (STRPTR)"AmiSMB 1.1";
+    nb.nb_Descr = (STRPTR)"SMB 2/3 Share Mounter";
+    nb.nb_Unique = NBU_UNIQUE | NBU_NOTIFY;
+    nb.nb_Flags = COF_SHOW_HIDE;
+    nb.nb_Pri = 0;
+    nb.nb_Port = g_cx_port;
+
+    g_cx_broker = CxBroker(&nb, &err);
+    if (!g_cx_broker) {
+        DeleteMsgPort(g_cx_port);
+        g_cx_port = NULL;
+        if (err == CBERR_DUP && is_duplicate) {
+            *is_duplicate = 1;
+        }
+        return -1;
+    }
+
+    if (cx_set_hotkey_filter(hotkey) != 0) {
+        /* Fallback to default hotkey if user config had invalid syntax */
+        (void)cx_set_hotkey_filter(AMISMB_DEFAULT_HOTKEY);
+    }
+    ActivateCxObj(g_cx_broker, 1L);
+    return 0;
+}
+
+void gui_cx_cleanup(void)
+{
+    if (CxBase && g_cx_broker) {
+        DeleteCxObjAll(g_cx_broker);
+        g_cx_broker = NULL;
+        g_cx_filter = NULL;
+    }
+    if (g_cx_port) {
+        struct Message *m;
+        while ((m = GetMsg(g_cx_port)) != NULL) {
+            ReplyMsg(m);
+        }
+        DeleteMsgPort(g_cx_port);
+        g_cx_port = NULL;
+    }
+}
 
 static void set_status(gui_ctx_t *g, const char *msg)
 {
@@ -206,14 +308,33 @@ static void load_fields_from_selected(gui_ctx_t *g)
     GT_SetGadgetAttrs(g->g_auto, g->win, NULL,
                       GTCB_Checked, (ULONG)(s ? s->auto_mount : 0),
                       GA_Disabled, (ULONG)(!has), TAG_DONE);
+    GT_SetGadgetAttrs(g->g_hotkey, g->win, NULL,
+                      GTST_String, (ULONG)g->cfg->hotkey,
+                      GA_Disabled, (ULONG)(g_cx_broker == NULL), TAG_DONE);
+    GT_SetGadgetAttrs(g->g_hide, g->win, NULL,
+                      GA_Disabled, (ULONG)(g_cx_broker == NULL), TAG_DONE);
     GT_SetGadgetAttrs(g->g_mount, g->win, NULL,
                       GA_Disabled, (ULONG)(!has || mounted), TAG_DONE);
     GT_SetGadgetAttrs(g->g_unmount, g->win, NULL,
                       GA_Disabled, (ULONG)(!has || !mounted), TAG_DONE);
 }
 
+static void save_global_fields(gui_ctx_t *g)
+{
+    if (!g->win) return;
+    if (g->g_hotkey) {
+        struct StringInfo *si = (struct StringInfo *)g->g_hotkey->SpecialInfo;
+        const char *buf = (const char *)si->Buffer;
+        if (buf && buf[0] != '\0') {
+            strncpy(g->cfg->hotkey, buf, sizeof(g->cfg->hotkey) - 1);
+            g->cfg->hotkey[sizeof(g->cfg->hotkey) - 1] = '\0';
+        }
+    }
+}
+
 static void save_fields_to_selected(gui_ctx_t *g)
 {
+    save_global_fields(g);
     if (g->selected < 0 || g->selected >= g->cfg->count) return;
     smb_share_cfg_t *s = &g->cfg->shares[g->selected];
     if (mount_mgr_find(g->mgr, s->device) >= 0) return;
@@ -265,7 +386,7 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
     WORD lx = left;
     WORD lw = 212;
     WORD rx = (WORD)(lx + lw + 18 + 64);
-    WORD rw = 240;
+    WORD rw = 248;
 
     if (!gad) return NULL;
 
@@ -276,7 +397,7 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
     ng.ng_LeftEdge = lx;
     ng.ng_TopEdge = (WORD)(top + 12);
     ng.ng_Width = lw;
-    ng.ng_Height = 148;
+    ng.ng_Height = 156;
     ng.ng_GadgetText = (STRPTR)"SMB 2/3 Shares (* = mounted)";
     ng.ng_Flags = PLACETEXT_ABOVE;
     ng.ng_GadgetID = GID_LIST;
@@ -286,7 +407,7 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
                                    TAG_DONE);
 
     /* Left buttons: New / Delete / Save */
-    ng.ng_TopEdge = (WORD)(top + 166);
+    ng.ng_TopEdge = (WORD)(top + 174);
     ng.ng_Height = 16;
     ng.ng_Width = 68;
     ng.ng_Flags = PLACETEXT_IN;
@@ -320,7 +441,7 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
                                   GTST_MaxChars, 31, TAG_DONE);
 
     ng.ng_LeftEdge = (WORD)(rx + 142);
-    ng.ng_Width = 98;
+    ng.ng_Width = 106;
     ng.ng_GadgetText = (STRPTR)"Volume";
     ng.ng_GadgetID = GID_STR_VOL;
     g->g_vol = gad = CreateGadget(STRING_KIND, gad, &ng,
@@ -329,13 +450,13 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
     y += row_h;
     ng.ng_TopEdge = y;
     ng.ng_LeftEdge = rx;
-    ng.ng_Width = 152;
+    ng.ng_Width = 160;
     ng.ng_GadgetText = (STRPTR)"Server";
     ng.ng_GadgetID = GID_STR_SERVER;
     g->g_server = gad = CreateGadget(STRING_KIND, gad, &ng,
                                      GTST_MaxChars, 127, TAG_DONE);
 
-    ng.ng_LeftEdge = (WORD)(rx + 194);
+    ng.ng_LeftEdge = (WORD)(rx + 202);
     ng.ng_Width = 46;
     ng.ng_GadgetText = (STRPTR)"Port";
     ng.ng_GadgetID = GID_INT_PORT;
@@ -346,13 +467,13 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
     y += row_h;
     ng.ng_TopEdge = y;
     ng.ng_LeftEdge = rx;
-    ng.ng_Width = 176;
+    ng.ng_Width = 184;
     ng.ng_GadgetText = (STRPTR)"Share";
     ng.ng_GadgetID = GID_STR_SHARE;
     g->g_share = gad = CreateGadget(STRING_KIND, gad, &ng,
                                     GTST_MaxChars, 127, TAG_DONE);
 
-    ng.ng_LeftEdge = (WORD)(rx + 180);
+    ng.ng_LeftEdge = (WORD)(rx + 188);
     ng.ng_Width = 60;
     ng.ng_Flags = PLACETEXT_IN;
     ng.ng_GadgetText = (STRPTR)"Browse";
@@ -383,9 +504,9 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
     g->g_pass = gad = CreateGadget(STRING_KIND, gad, &ng,
                                    GTST_MaxChars, 127, TAG_DONE);
 
-    y += row_h + 2;
+    y += row_h;
     ng.ng_TopEdge = y;
-    ng.ng_LeftEdge = (WORD)(rx);
+    ng.ng_LeftEdge = rx;
     ng.ng_Width = 26;
     ng.ng_Height = 11;
     ng.ng_Flags = PLACETEXT_RIGHT;
@@ -393,41 +514,61 @@ static struct Gadget *create_gadgets(gui_ctx_t *g)
     ng.ng_GadgetID = GID_CHK_GUEST;
     g->g_guest = gad = CreateGadget(CHECKBOX_KIND, gad, &ng, TAG_DONE);
 
-    ng.ng_LeftEdge = (WORD)(rx + 84);
+    ng.ng_LeftEdge = (WORD)(rx + 120);
     ng.ng_GadgetText = (STRPTR)"Read-only";
     ng.ng_GadgetID = GID_CHK_RO;
     g->g_ro = gad = CreateGadget(CHECKBOX_KIND, gad, &ng, TAG_DONE);
 
-    y += 16;
+    y += 14;
     ng.ng_TopEdge = y;
     ng.ng_LeftEdge = rx;
     ng.ng_GadgetText = (STRPTR)"Auto-mount on start";
     ng.ng_GadgetID = GID_CHK_AUTO;
     g->g_auto = gad = CreateGadget(CHECKBOX_KIND, gad, &ng, TAG_DONE);
 
+    /* Hotkey string + Hide button */
+    y += 15;
+    ng.ng_TopEdge = y;
+    ng.ng_LeftEdge = rx;
+    ng.ng_Width = 184;
+    ng.ng_Height = 14;
+    ng.ng_Flags = PLACETEXT_LEFT;
+    ng.ng_GadgetText = (STRPTR)"Hotkey";
+    ng.ng_GadgetID = GID_STR_HOTKEY;
+    g->g_hotkey = gad = CreateGadget(STRING_KIND, gad, &ng,
+                                     GTST_String, (ULONG)g->cfg->hotkey,
+                                     GTST_MaxChars, 63, TAG_DONE);
+
+    ng.ng_LeftEdge = (WORD)(rx + 188);
+    ng.ng_Width = 60;
+    ng.ng_Flags = PLACETEXT_IN;
+    ng.ng_GadgetText = (STRPTR)"Hide";
+    ng.ng_GadgetID = GID_BTN_HIDE;
+    g->g_hide = gad = CreateGadget(BUTTON_KIND, gad, &ng, TAG_DONE);
+
     /* Action buttons: Test / Mount / Unmount */
-    ng.ng_TopEdge = (WORD)(top + 166);
+    ng.ng_TopEdge = (WORD)(top + 174);
     ng.ng_Height = 16;
-    ng.ng_Width = 76;
+    ng.ng_Width = 80;
     ng.ng_Flags = PLACETEXT_IN;
     ng.ng_LeftEdge = rx;
     ng.ng_GadgetText = (STRPTR)"Test";
     ng.ng_GadgetID = GID_BTN_TEST;
     gad = CreateGadget(BUTTON_KIND, gad, &ng, TAG_DONE);
 
-    ng.ng_LeftEdge = (WORD)(rx + 82);
+    ng.ng_LeftEdge = (WORD)(rx + 84);
     ng.ng_GadgetText = (STRPTR)"Mount";
     ng.ng_GadgetID = GID_BTN_MOUNT;
     g->g_mount = gad = CreateGadget(BUTTON_KIND, gad, &ng, TAG_DONE);
 
-    ng.ng_LeftEdge = (WORD)(rx + 164);
+    ng.ng_LeftEdge = (WORD)(rx + 168);
     ng.ng_GadgetText = (STRPTR)"Unmount";
     ng.ng_GadgetID = GID_BTN_UNMOUNT;
     g->g_unmount = gad = CreateGadget(BUTTON_KIND, gad, &ng, TAG_DONE);
 
     /* Bottom status bar + Minimize button */
     ng.ng_LeftEdge = lx;
-    ng.ng_TopEdge = (WORD)(top + 188);
+    ng.ng_TopEdge = (WORD)(top + 196);
     ng.ng_Width = (WORD)(rx + rw - lx - 78);
     ng.ng_Height = 14;
     ng.ng_GadgetText = NULL;
@@ -601,13 +742,13 @@ static struct Gadget *create_min_gadgets(gui_ctx_t *g)
 
     if (!gad) return NULL;
 
-    /* Top summary text + Expand button */
+    /* Top summary text + Hide + Expand buttons */
     memset(&ng, 0, sizeof(ng));
     ng.ng_TextAttr = &g_topaz8;
     ng.ng_VisualInfo = g->vi;
     ng.ng_LeftEdge = left;
     ng.ng_TopEdge = top;
-    ng.ng_Width = (WORD)(w - 74);
+    ng.ng_Width = (WORD)(w - 124);
     ng.ng_Height = 14;
     ng.ng_GadgetID = GID_MIN_SUMMARY;
     g->g_min_summary = gad = CreateGadget(TEXT_KIND, gad, &ng,
@@ -615,8 +756,16 @@ static struct Gadget *create_min_gadgets(gui_ctx_t *g)
                                           GTTX_Border, TRUE,
                                           TAG_DONE);
 
-    ng.ng_LeftEdge = (WORD)(left + w - 70);
-    ng.ng_Width = 70;
+    ng.ng_LeftEdge = (WORD)(left + w - 120);
+    ng.ng_Width = 52;
+    ng.ng_Flags = PLACETEXT_IN;
+    ng.ng_GadgetText = (STRPTR)"Hide";
+    ng.ng_GadgetID = GID_MIN_HIDE;
+    gad = CreateGadget(BUTTON_KIND, gad, &ng,
+                       GA_Disabled, (ULONG)(g_cx_broker == NULL), TAG_DONE);
+
+    ng.ng_LeftEdge = (WORD)(left + w - 64);
+    ng.ng_Width = 64;
     ng.ng_Flags = PLACETEXT_IN;
     ng.ng_GadgetText = (STRPTR)"Expand";
     ng.ng_GadgetID = GID_MIN_EXPAND;
@@ -646,6 +795,37 @@ static struct Gadget *create_min_gadgets(gui_ctx_t *g)
     return gad;
 }
 
+static void close_and_unlock_window(gui_ctx_t *g)
+{
+    if (g->win) {
+        struct IntuiMessage *rem;
+        while ((rem = GT_GetIMsg(g->win->UserPort)) != NULL) {
+            GT_ReplyIMsg(rem);
+        }
+        g->win_left = g->win->LeftEdge;
+        g->win_top = g->win->TopEdge;
+        CloseWindow(g->win);
+        g->win = NULL;
+    }
+    if (g->glist) {
+        FreeGadgets(g->glist);
+        g->glist = NULL;
+    }
+    if (g->vi) {
+        FreeVisualInfo(g->vi);
+        g->vi = NULL;
+    }
+    if (g->scr) {
+        UnlockPubScreen(NULL, g->scr);
+        g->scr = NULL;
+    }
+    g->g_list = g->g_dev = g->g_vol = g->g_server = g->g_port = NULL;
+    g->g_share = g->g_browse = g->g_domain = g->g_user = g->g_pass = NULL;
+    g->g_guest = g->g_ro = g->g_auto = g->g_hotkey = g->g_hide = NULL;
+    g->g_mount = g->g_unmount = g->g_status = NULL;
+    g->g_min_summary = g->g_min_list = g->g_min_detail = NULL;
+}
+
 static int open_mode_window(gui_ctx_t *g, int minimized)
 {
     if (g->win) {
@@ -663,10 +843,24 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
         g->glist = NULL;
     }
 
+    if (!g->scr) {
+        g->scr = LockPubScreen(NULL);
+        if (!g->scr) return -1;
+    }
+    if (!g->vi) {
+        g->vi = GetVisualInfo(g->scr, TAG_DONE);
+        if (!g->vi) {
+            UnlockPubScreen(NULL, g->scr);
+            g->scr = NULL;
+            return -1;
+        }
+    }
+
     /* Clear mode-specific gadget pointers */
     g->g_list = g->g_dev = g->g_vol = g->g_server = g->g_port = NULL;
     g->g_share = g->g_browse = g->g_domain = g->g_user = g->g_pass = NULL;
-    g->g_guest = g->g_ro = g->g_auto = g->g_mount = g->g_unmount = g->g_status = NULL;
+    g->g_guest = g->g_ro = g->g_auto = g->g_hotkey = g->g_hide = NULL;
+    g->g_mount = g->g_unmount = g->g_status = NULL;
     g->g_min_summary = g->g_min_list = g->g_min_detail = NULL;
     g->minimized = minimized;
 
@@ -678,20 +872,21 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
         refresh_min_stats(g, 1);
 
         if (!create_min_gadgets(g)) {
-            FreeGadgets(g->glist);
-            g->glist = NULL;
+            close_and_unlock_window(g);
             return -1;
         }
 
         WORD win_w = (WORD)(g->scr->WBorLeft + 8 + 384 + 8 + g->scr->WBorRight);
         WORD win_h = (WORD)(g->scr->WBorTop + g->scr->Font->ta_YSize + 1 + 6 + 96 + 4 + g->scr->WBorBottom);
+        WORD top_pos = g->win_top;
+        if (top_pos + win_h > g->scr->Height) top_pos = 0;
 
         g->win = OpenWindowTags(NULL,
             WA_Title, (ULONG)"AmiSMB - Active Connections",
             WA_Width, (ULONG)win_w,
             WA_Height, (ULONG)win_h,
             WA_Left, (ULONG)g->win_left,
-            WA_Top, (ULONG)g->win_top,
+            WA_Top, (ULONG)top_pos,
             WA_Gadgets, (ULONG)g->glist,
             WA_DragBar, TRUE,
             WA_DepthGadget, TRUE,
@@ -702,8 +897,7 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
             WA_PubScreen, (ULONG)g->scr,
             TAG_DONE);
         if (!g->win) {
-            FreeGadgets(g->glist);
-            g->glist = NULL;
+            close_and_unlock_window(g);
             return -1;
         }
         GT_RefreshWindow(g->win, NULL);
@@ -711,20 +905,21 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
     } else {
         rebuild_list_labels(g);
         if (!create_gadgets(g)) {
-            FreeGadgets(g->glist);
-            g->glist = NULL;
+            close_and_unlock_window(g);
             return -1;
         }
 
-        WORD win_w = (WORD)(g->scr->WBorLeft + 10 + 212 + 18 + 64 + 240 + 10 + g->scr->WBorRight);
-        WORD win_h = (WORD)(g->scr->WBorTop + g->scr->Font->ta_YSize + 1 + 8 + 208 + 8 + g->scr->WBorBottom);
+        WORD win_w = (WORD)(g->scr->WBorLeft + 10 + 212 + 18 + 64 + 248 + 10 + g->scr->WBorRight);
+        WORD win_h = (WORD)(g->scr->WBorTop + g->scr->Font->ta_YSize + 1 + 8 + 216 + 8 + g->scr->WBorBottom);
+        WORD top_pos = g->win_top;
+        if (top_pos + win_h > g->scr->Height) top_pos = 0;
 
         g->win = OpenWindowTags(NULL,
             WA_Title, (ULONG)"AmiSMB - SMB 2/3 Share Mounter",
             WA_Width, (ULONG)win_w,
             WA_Height, (ULONG)win_h,
             WA_Left, (ULONG)g->win_left,
-            WA_Top, (ULONG)g->win_top,
+            WA_Top, (ULONG)top_pos,
             WA_Gadgets, (ULONG)g->glist,
             WA_DragBar, TRUE,
             WA_DepthGadget, TRUE,
@@ -736,13 +931,15 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
             WA_PubScreen, (ULONG)g->scr,
             TAG_DONE);
         if (!g->win) {
-            FreeGadgets(g->glist);
-            g->glist = NULL;
+            close_and_unlock_window(g);
             return -1;
         }
         GT_RefreshWindow(g->win, NULL);
         load_fields_from_selected(g);
     }
+    ScreenToFront(g->scr);
+    WindowToFront(g->win);
+    ActivateWindow(g->win);
     return 0;
 }
 
@@ -848,18 +1045,25 @@ static int pick_share_modal(gui_ctx_t *g, char names[AMISMB_MAX_BROWSE_SHARES][1
     return accepted ? sel : -1;
 }
 
-static int confirm_quit_with_mounts(struct Window *win, int count, int minimized)
+static int confirm_quit_with_mounts(struct Window *win, int count, const char *hotkey)
 {
-    char body[128];
-    snprintf(body, sizeof(body),
-             "%d SMB share(s) are currently mounted.\nUnmount all and quit?",
-             count);
+    char body[192];
+    if (g_cx_broker != NULL) {
+        snprintf(body, sizeof(body),
+                 "%d SMB share(s) are currently mounted.\n"
+                 "Hide to hotkey (%s), or unmount all & quit?",
+                 count, (hotkey && hotkey[0]) ? hotkey : AMISMB_DEFAULT_HOTKEY);
+    } else {
+        snprintf(body, sizeof(body),
+                 "%d SMB share(s) are currently mounted.\nUnmount all and quit?",
+                 count);
+    }
     struct EasyStruct es = {
         sizeof(struct EasyStruct),
         0,
         (STRPTR)"AmiSMB",
         (STRPTR)body,
-        (STRPTR)(minimized ? "Unmount & Quit|Expand|Cancel" : "Unmount & Quit|Cancel")
+        (STRPTR)(g_cx_broker ? "Hide (Hotkey)|Unmount & Quit|Cancel" : "Unmount & Quit|Cancel")
     };
     return EasyRequestArgs(win, &es, NULL, NULL);
 }
@@ -874,124 +1078,207 @@ int run_gui(smb_config_t *cfg, mount_manager_t *mgr, const char *cfg_path)
     g.mgr = mgr;
     g.cfg_path = cfg_path;
     g.win_left = 40;
-    g.win_top = 40;
+    g.win_top = 30;
     g.selected = (cfg->count > 0) ? 0 : -1;
-    strncpy(g.status_text, "Ready - SMB 2.0.2 / 2.1 / 3.0 / 3.0.2 / 3.1.1",
-            sizeof(g.status_text) - 1);
+    snprintf(g.status_text, sizeof(g.status_text),
+             "Ready - Hide/Show Hotkey: %s",
+             cfg->hotkey[0] ? cfg->hotkey : AMISMB_DEFAULT_HOTKEY);
 
-    g.scr = LockPubScreen(NULL);
-    if (!g.scr) return 20;
-
-    g.vi = GetVisualInfo(g.scr, TAG_DONE);
-    if (!g.vi) {
-        UnlockPubScreen(NULL, g.scr);
-        return 20;
-    }
-
+    /* Always start unhidden so the GUI and configured hotkey are visible */
     if (open_mode_window(&g, 0) != 0) {
-        FreeVisualInfo(g.vi);
-        UnlockPubScreen(NULL, g.scr);
         return 20;
     }
 
     while (!done) {
-        int switch_to_mode = -1;
-        WaitPort(g.win->UserPort);
-        struct IntuiMessage *im;
-        while ((im = GT_GetIMsg(g.win->UserPort)) != NULL) {
-            ULONG cls = im->Class;
-            UWORD code = im->Code;
-            struct Gadget *gad = (struct Gadget *)im->IAddress;
-            GT_ReplyIMsg(im);
+        int switch_to_mode = -1; /* -1 = none, 0 = full, 1 = min, 2 = hide */
+        ULONG cx_sig = g_cx_port ? (1UL << g_cx_port->mp_SigBit) : 0UL;
+        ULONG win_sig = g.win ? (1UL << g.win->UserPort->mp_SigBit) : 0UL;
+        ULONG sigs = Wait(cx_sig | win_sig | SIGBREAKF_CTRL_C);
 
-            if (cls == IDCMP_REFRESHWINDOW) {
-                GT_BeginRefresh(g.win);
-                GT_EndRefresh(g.win, TRUE);
-            } else if (cls == IDCMP_INTUITICKS) {
-                if (g.minimized) {
-                    g.tick_counter++;
-                    if (g.tick_counter >= 10) {
-                        g.tick_counter = 0;
-                        refresh_min_stats(&g, 0);
+        if (sigs & SIGBREAKF_CTRL_C) {
+            done = 1;
+            break;
+        }
+
+        if ((sigs & cx_sig) && g_cx_port && CxBase) {
+            CxMsg *cmsg;
+            while ((cmsg = (CxMsg *)GetMsg(g_cx_port)) != NULL) {
+                LONG msgid = CxMsgID(cmsg);
+                ULONG msgtype = CxMsgType(cmsg);
+                ReplyMsg((struct Message *)cmsg);
+
+                if (msgtype == CXM_IEVENT && msgid == EVT_HOTKEY) {
+                    if (g.win) {
+                        if (!g.minimized) save_fields_to_selected(&g);
+                        switch_to_mode = 2; /* Hide */
+                    } else {
+                        switch_to_mode = g.minimized ? 1 : 0;
+                    }
+                } else if (msgtype == CXM_COMMAND) {
+                    switch (msgid) {
+                        case CXCMD_APPEAR:
+                        case CXCMD_UNIQUE:
+                            if (g.win) {
+                                ScreenToFront(g.scr);
+                                WindowToFront(g.win);
+                                ActivateWindow(g.win);
+                            } else {
+                                switch_to_mode = g.minimized ? 1 : 0;
+                            }
+                            break;
+                        case CXCMD_DISAPPEAR:
+                            if (g.win) {
+                                if (!g.minimized) save_fields_to_selected(&g);
+                                switch_to_mode = 2;
+                            }
+                            break;
+                        case CXCMD_DISABLE:
+                            if (g_cx_broker) ActivateCxObj(g_cx_broker, 0L);
+                            break;
+                        case CXCMD_ENABLE:
+                            if (g_cx_broker) ActivateCxObj(g_cx_broker, 1L);
+                            break;
+                        case CXCMD_KILL:
+                            done = 1;
+                            break;
+                        default:
+                            break;
                     }
                 }
-            } else if (cls == IDCMP_CLOSEWINDOW) {
-                int mc = mount_mgr_count(g.mgr);
-                if (mc == 0) {
-                    done = 1;
-                } else {
-                    int ans = confirm_quit_with_mounts(g.win, mc, g.minimized);
-                    if (ans == 1) {
-                        done = 1;
-                    } else if (g.minimized && ans == 2) {
-                        switch_to_mode = 0;
-                        break;
-                    }
-                }
-            } else if (cls == IDCMP_GADGETUP && gad) {
-                switch (gad->GadgetID) {
-                    case GID_BTN_MINIMIZE:
-                        save_fields_to_selected(&g);
-                        switch_to_mode = 1;
-                        break;
+            }
+        }
 
-                    case GID_MIN_EXPAND:
-                        switch_to_mode = 0;
-                        break;
+        if ((sigs & win_sig) && g.win && switch_to_mode < 0 && !done) {
+            struct IntuiMessage *im;
+            while ((im = GT_GetIMsg(g.win->UserPort)) != NULL) {
+                ULONG cls = im->Class;
+                UWORD code = im->Code;
+                struct Gadget *gad = (struct Gadget *)im->IAddress;
+                GT_ReplyIMsg(im);
 
-                    case GID_MIN_LIST:
-                        if ((int)code < g.min_count) {
-                            g.min_selected = (int)code;
+                if (cls == IDCMP_REFRESHWINDOW) {
+                    GT_BeginRefresh(g.win);
+                    GT_EndRefresh(g.win, TRUE);
+                } else if (cls == IDCMP_INTUITICKS) {
+                    if (g.minimized) {
+                        g.tick_counter++;
+                        if (g.tick_counter >= 10) {
+                            g.tick_counter = 0;
                             refresh_min_stats(&g, 0);
                         }
-                        break;
-
-                    case GID_LIST:
-                        save_fields_to_selected(&g);
-                        g.selected = (int)code;
-                        load_fields_from_selected(&g);
-                        break;
-
-                    case GID_BTN_NEW: {
-                        save_fields_to_selected(&g);
-                        if (g.cfg->count >= AMISMB_MAX_SHARES) {
-                            set_status(&g, "Maximum of 16 shares reached");
-                            break;
-                        }
-                        smb_share_cfg_t ns;
-                        share_cfg_defaults(&ns, g.cfg->count);
-                        g.selected = config_add(g.cfg, &ns);
-                        rebuild_list_labels(&g);
-                        load_fields_from_selected(&g);
-                        set_status(&g, "Added new share - edit fields and Save or Mount");
-                        break;
                     }
+                } else if (cls == IDCMP_CLOSEWINDOW) {
+                    if (!g.minimized) save_fields_to_selected(&g);
+                    int mc = mount_mgr_count(g.mgr);
+                    if (mc == 0) {
+                        done = 1;
+                    } else {
+                        int ans = confirm_quit_with_mounts(g.win, mc, g.cfg->hotkey);
+                        if (g_cx_broker) {
+                            if (ans == 1) {
+                                switch_to_mode = 2; /* Hide */
+                                break;
+                            } else if (ans == 2) {
+                                done = 1;
+                            }
+                        } else if (ans == 1) {
+                            done = 1;
+                        }
+                    }
+                } else if (cls == IDCMP_GADGETUP && gad) {
+                    switch (gad->GadgetID) {
+                        case GID_BTN_HIDE:
+                            save_fields_to_selected(&g);
+                            if (cx_set_hotkey_filter(g.cfg->hotkey) != 0) {
+                                set_status(&g, "Invalid hotkey (example: ctrl alt s)");
+                            } else if (g_cx_broker) {
+                                switch_to_mode = 2;
+                            }
+                            break;
 
-                    case GID_BTN_DEL:
-                        if (g.selected >= 0 && g.selected < g.cfg->count) {
-                            const char *dev = g.cfg->shares[g.selected].device;
-                            if (mount_mgr_find(g.mgr, dev) >= 0) {
-                                set_status(&g, "Unmount the share before deleting it");
+                        case GID_MIN_HIDE:
+                            if (g_cx_broker) switch_to_mode = 2;
+                            break;
+
+                        case GID_STR_HOTKEY:
+                            save_fields_to_selected(&g);
+                            if (cx_set_hotkey_filter(g.cfg->hotkey) == 0) {
+                                char msg[128];
+                                snprintf(msg, sizeof(msg), "Active hotkey: %s (click Save to persist)",
+                                         g.cfg->hotkey);
+                                set_status(&g, msg);
+                            } else {
+                                set_status(&g, "Invalid hotkey syntax (example: ctrl alt s)");
+                            }
+                            break;
+
+                        case GID_BTN_MINIMIZE:
+                            save_fields_to_selected(&g);
+                            switch_to_mode = 1;
+                            break;
+
+                        case GID_MIN_EXPAND:
+                            switch_to_mode = 0;
+                            break;
+
+                        case GID_MIN_LIST:
+                            if ((int)code < g.min_count) {
+                                g.min_selected = (int)code;
+                                refresh_min_stats(&g, 0);
+                            }
+                            break;
+
+                        case GID_LIST:
+                            save_fields_to_selected(&g);
+                            g.selected = (int)code;
+                            load_fields_from_selected(&g);
+                            break;
+
+                        case GID_BTN_NEW: {
+                            save_fields_to_selected(&g);
+                            if (g.cfg->count >= AMISMB_MAX_SHARES) {
+                                set_status(&g, "Maximum of 16 shares reached");
                                 break;
                             }
-                            config_remove(g.cfg, g.selected);
+                            smb_share_cfg_t ns;
+                            share_cfg_defaults(&ns, g.cfg->count);
+                            g.selected = config_add(g.cfg, &ns);
                             rebuild_list_labels(&g);
                             load_fields_from_selected(&g);
-                            set_status(&g, "Share removed");
+                            set_status(&g, "Added new share - edit fields and Save or Mount");
+                            break;
                         }
-                        break;
 
-                    case GID_BTN_SAVE:
-                        save_fields_to_selected(&g);
-                        rebuild_list_labels(&g);
-                        if (config_save(g.cfg, g.cfg_path) == 0) {
-                            char msg[160];
-                            snprintf(msg, sizeof(msg), "Saved config to %s", g.cfg_path);
-                            set_status(&g, msg);
-                        } else {
-                            set_status(&g, "Failed to save config file");
-                        }
-                        break;
+                        case GID_BTN_DEL:
+                            if (g.selected >= 0 && g.selected < g.cfg->count) {
+                                const char *dev = g.cfg->shares[g.selected].device;
+                                if (mount_mgr_find(g.mgr, dev) >= 0) {
+                                    set_status(&g, "Unmount the share before deleting it");
+                                    break;
+                                }
+                                config_remove(g.cfg, g.selected);
+                                rebuild_list_labels(&g);
+                                load_fields_from_selected(&g);
+                                set_status(&g, "Share removed");
+                            }
+                            break;
+
+                        case GID_BTN_SAVE:
+                            save_fields_to_selected(&g);
+                            rebuild_list_labels(&g);
+                            if (g_cx_broker && cx_set_hotkey_filter(g.cfg->hotkey) != 0) {
+                                set_status(&g, "Invalid hotkey syntax (example: ctrl alt s)");
+                                break;
+                            }
+                            if (config_save(g.cfg, g.cfg_path) == 0) {
+                                char msg[160];
+                                snprintf(msg, sizeof(msg), "Saved config & hotkey (%s) to %s",
+                                         g.cfg->hotkey, g.cfg_path);
+                                set_status(&g, msg);
+                            } else {
+                                set_status(&g, "Failed to save config file");
+                            }
+                            break;
 
                     case GID_BTN_BROWSE:
                         if (g.selected >= 0 && g.selected < g.cfg->count) {
@@ -1084,19 +1371,19 @@ int run_gui(smb_config_t *cfg, mount_manager_t *mgr, const char *cfg_path)
                 }
                 if (switch_to_mode >= 0) break;
             }
+            }
         }
-        if (switch_to_mode >= 0) {
-            if (open_mode_window(&g, switch_to_mode) != 0) {
+        if (switch_to_mode == 2) {
+            close_and_unlock_window(&g);
+        } else if (switch_to_mode == 0 || switch_to_mode == 1) {
+            if (open_mode_window(&g, switch_to_mode) != 0 && !g_cx_broker) {
                 done = 1;
             }
         }
     }
 
     mount_stop_all(g.mgr);
-    if (g.win) CloseWindow(g.win);
-    if (g.glist) FreeGadgets(g.glist);
-    FreeVisualInfo(g.vi);
-    UnlockPubScreen(NULL, g.scr);
+    close_and_unlock_window(&g);
     return 0;
 }
 

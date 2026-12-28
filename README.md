@@ -1,4 +1,4 @@
-# AmiSMB 1.0
+# AmiSMB 1.1
 
 A standalone **Motorola 68000 AmigaOS 2.04+ SMB 2/3 Share Mounter** (`-noixemul`) with a native **Workbench GadTools GUI**, **live minimized connection telemetry**, **AmigaShell CLI**, and an **embedded AmigaDOS filesystem handler** — no separate `L:` handler file or external crypto library required.
 
@@ -17,8 +17,9 @@ A standalone **Motorola 68000 AmigaOS 2.04+ SMB 2/3 Share Mounter** (`-noixemul`
 - **Native GadTools GUI + Server Share Browser**:
   - Add, edit, save, test, mount, and unmount up to 16 SMB 2/3 shares (`ENVARC:AmiSMB.cfg`), with **Guest**, **Read-only**, and **Auto-mount on start** options.
   - Click **Browse** next to the `Share` field to query available disk shares directly from the server over `IPC$` DCE/RPC `SRVSVC` (`NetrShareEnum`).
-- **Compact Minimize / Live Stats Monitor**:
+- **Compact Minimize / Live Stats Monitor & Global Hide Hotkey**:
   - Click **Minimize** to collapse the window into a compact `"AmiSMB - Active Connections"` monitor displaying active mounts, negotiated SMB dialect, `RW`/`RO` mode, live RX/TX byte counters, open files, active locks, DOS packet count, and connection uptime (with **Expand** to return to the full UI).
+  - **Hide to Hotkey (`commodities.library`)**: Starts unhidden showing the configurable **Hotkey** (default `ctrl alt s`, saved in `ENVARC:AmiSMB.cfg`) and a **Hide** button. Clicking **Hide** (or pressing the hotkey) closes the window completely so the app is not shown on screen at all until you press the hotkey again (or click *Show Interface* in AmigaOS `Exchange`).
 
 ## Requirements
 

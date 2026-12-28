@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #define AMISMB_MAX_SHARES 16
+#define AMISMB_DEFAULT_HOTKEY "ctrl alt s"
 
 typedef struct {
     char device[32];      /* e.g. "SMB0" (mounted as SMB0:) */
@@ -20,6 +21,7 @@ typedef struct {
 } smb_share_cfg_t;
 
 typedef struct {
+    char hotkey[64];      /* Commodities hotkey to hide/show app, e.g. "ctrl alt s" */
     smb_share_cfg_t shares[AMISMB_MAX_SHARES];
     int count;
 } smb_config_t;

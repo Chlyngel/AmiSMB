@@ -48,6 +48,7 @@ static void strip_colon(const char *in, char *out, size_t cap)
 void config_init(smb_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    copy_str(cfg->hotkey, sizeof(cfg->hotkey), AMISMB_DEFAULT_HOTKEY);
 }
 
 void share_cfg_defaults(smb_share_cfg_t *s, int index)
@@ -117,6 +118,7 @@ int config_load(smb_config_t *cfg, const char *path)
     FILE *fp;
     char line[384];
     int cur = -1;
+    int in_settings = 0;
 
     config_init(cfg);
     if (!path) path = config_default_path();
@@ -128,6 +130,12 @@ int config_load(smb_config_t *cfg, const char *path)
         if (line[0] == '\0' || line[0] == '#' || line[0] == ';') continue;
 
         if (line[0] == '[' && line[strlen(line) - 1] == ']') {
+            if (str_ieq(line, "[settings]")) {
+                in_settings = 1;
+                cur = -1;
+                continue;
+            }
+            in_settings = 0;
             if (cfg->count >= AMISMB_MAX_SHARES) {
                 cur = -1;
                 continue;
@@ -140,7 +148,6 @@ int config_load(smb_config_t *cfg, const char *path)
             continue;
         }
 
-        if (cur < 0) continue;
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = '\0';
@@ -148,6 +155,15 @@ int config_load(smb_config_t *cfg, const char *path)
         char *val = eq + 1;
         trim_inplace(key);
         trim_inplace(val);
+
+        if (in_settings) {
+            if (str_ieq(key, "hotkey") && val[0] != '\0') {
+                copy_str(cfg->hotkey, sizeof(cfg->hotkey), val);
+            }
+            continue;
+        }
+
+        if (cur < 0) continue;
 
         smb_share_cfg_t *s = &cfg->shares[cur];
         if (str_ieq(key, "device"))          strip_colon(val, s->device, sizeof(s->device));
@@ -178,6 +194,9 @@ int config_save(const smb_config_t *cfg, const char *path)
     if (!fp) return -1;
 
     fprintf(fp, "# AmiSMB share configuration\n\n");
+    fprintf(fp, "[settings]\n");
+    fprintf(fp, "hotkey=%s\n\n", cfg->hotkey[0] ? cfg->hotkey : AMISMB_DEFAULT_HOTKEY);
+
     for (i = 0; i < cfg->count; i++) {
         const smb_share_cfg_t *s = &cfg->shares[i];
         fprintf(fp, "[share]\n");

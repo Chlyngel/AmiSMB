@@ -141,6 +141,8 @@ static void test_config(void)
 
     printf("[Config tests]\n");
     config_init(&cfg);
+    assert(strcmp(cfg.hotkey, "ctrl alt s") == 0);
+    strcpy(cfg.hotkey, "lcommand lshift s");
     share_cfg_defaults(&s, 0);
     strcpy(s.device, "NAS:");
     strcpy(s.volume, "Media");
@@ -154,6 +156,7 @@ static void test_config(void)
     assert(config_save(&cfg, path) == 0);
 
     assert(config_load(&loaded, path) == 0);
+    assert(strcmp(loaded.hotkey, "lcommand lshift s") == 0);
     assert(loaded.count == 1);
     assert(strcmp(loaded.shares[0].device, "NAS") == 0);
     assert(strcmp(loaded.shares[0].volume, "Media") == 0);
