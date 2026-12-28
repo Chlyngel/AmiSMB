@@ -57,6 +57,22 @@ enum {
 };
 
 #define EVT_HOTKEY 1L
+#define AMISMB_VERSION_STR "1.2"
+
+enum {
+    MID_ABOUT = 1,
+    MID_HIDE,
+    MID_QUIT
+};
+
+static struct NewMenu g_newmenu[] = {
+    { NM_TITLE, (STRPTR)"Project",  NULL,        0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"About...", (STRPTR)"?", 0, 0, (APTR)MID_ABOUT },
+    { NM_ITEM,  NM_BARLABEL,        NULL,        0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Hide",     (STRPTR)"H", 0, 0, (APTR)MID_HIDE },
+    { NM_ITEM,  (STRPTR)"Quit",     (STRPTR)"Q", 0, 0, (APTR)MID_QUIT },
+    { NM_END,   NULL,               NULL,        0, 0, NULL }
+};
 
 extern struct Library *CxBase;
 static struct MsgPort *g_cx_port = NULL;
@@ -76,6 +92,7 @@ typedef struct {
     struct Screen *scr;
     APTR vi;
     struct Window *win;
+    struct Menu *menu;
     struct Gadget *glist;
     WORD win_left;
     WORD win_top;
@@ -172,7 +189,7 @@ int gui_cx_init(const char *hotkey, int *is_duplicate)
     memset(&nb, 0, sizeof(nb));
     nb.nb_Version = NB_VERSION;
     nb.nb_Name = (STRPTR)"AmiSMB";
-    nb.nb_Title = (STRPTR)"AmiSMB 1.1";
+    nb.nb_Title = (STRPTR)"AmiSMB 1.2";
     nb.nb_Descr = (STRPTR)"SMB 2/3 Share Mounter";
     nb.nb_Unique = NBU_UNIQUE | NBU_NOTIFY;
     nb.nb_Flags = COF_SHOW_HIDE;
@@ -798,6 +815,9 @@ static struct Gadget *create_min_gadgets(gui_ctx_t *g)
 static void close_and_unlock_window(gui_ctx_t *g)
 {
     if (g->win) {
+        if (g->menu) {
+            ClearMenuStrip(g->win);
+        }
         struct IntuiMessage *rem;
         while ((rem = GT_GetIMsg(g->win->UserPort)) != NULL) {
             GT_ReplyIMsg(rem);
@@ -810,6 +830,10 @@ static void close_and_unlock_window(gui_ctx_t *g)
     if (g->glist) {
         FreeGadgets(g->glist);
         g->glist = NULL;
+    }
+    if (g->menu) {
+        FreeMenus(g->menu);
+        g->menu = NULL;
     }
     if (g->vi) {
         FreeVisualInfo(g->vi);
@@ -829,6 +853,9 @@ static void close_and_unlock_window(gui_ctx_t *g)
 static int open_mode_window(gui_ctx_t *g, int minimized)
 {
     if (g->win) {
+        if (g->menu) {
+            ClearMenuStrip(g->win);
+        }
         struct IntuiMessage *rem;
         while ((rem = GT_GetIMsg(g->win->UserPort)) != NULL) {
             GT_ReplyIMsg(rem);
@@ -853,6 +880,13 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
             UnlockPubScreen(NULL, g->scr);
             g->scr = NULL;
             return -1;
+        }
+    }
+    if (!g->menu) {
+        g->menu = CreateMenus(g_newmenu, TAG_DONE);
+        if (g->menu && !LayoutMenus(g->menu, g->vi, GTMN_NewLookMenus, TRUE, TAG_DONE)) {
+            FreeMenus(g->menu);
+            g->menu = NULL;
         }
     }
 
@@ -892,7 +926,8 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
             WA_DepthGadget, TRUE,
             WA_CloseGadget, TRUE,
             WA_Activate, TRUE,
-            WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW |
+            WA_NewLookMenus, TRUE,
+            WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW | IDCMP_MENUPICK |
                       IDCMP_INTUITICKS | LISTVIEWIDCMP | BUTTONIDCMP,
             WA_PubScreen, (ULONG)g->scr,
             TAG_DONE);
@@ -900,6 +935,7 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
             close_and_unlock_window(g);
             return -1;
         }
+        if (g->menu) SetMenuStrip(g->win, g->menu);
         GT_RefreshWindow(g->win, NULL);
         refresh_min_stats(g, 1);
     } else {
@@ -925,7 +961,8 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
             WA_DepthGadget, TRUE,
             WA_CloseGadget, TRUE,
             WA_Activate, TRUE,
-            WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW |
+            WA_NewLookMenus, TRUE,
+            WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW | IDCMP_MENUPICK |
                       LISTVIEWIDCMP | BUTTONIDCMP | STRINGIDCMP |
                       INTEGERIDCMP | CHECKBOXIDCMP,
             WA_PubScreen, (ULONG)g->scr,
@@ -934,6 +971,7 @@ static int open_mode_window(gui_ctx_t *g, int minimized)
             close_and_unlock_window(g);
             return -1;
         }
+        if (g->menu) SetMenuStrip(g->win, g->menu);
         GT_RefreshWindow(g->win, NULL);
         load_fields_from_selected(g);
     }
@@ -1043,6 +1081,21 @@ static int pick_share_modal(gui_ctx_t *g, char names[AMISMB_MAX_BROWSE_SHARES][1
     CloseWindow(pwin);
     FreeGadgets(pglist);
     return accepted ? sel : -1;
+}
+
+static void show_about_requester(struct Window *win)
+{
+    struct EasyStruct es = {
+        sizeof(struct EasyStruct),
+        0,
+        (STRPTR)"About AmiSMB",
+        (STRPTR)"AmiSMB " AMISMB_VERSION_STR "\n"
+                "Standalone SMB 2/3 Share Mounter\n\n"
+                "Author: Christian Lyng\n"
+                "https://github.com/Chlyngel/AmiSMB",
+        (STRPTR)"OK"
+    };
+    (void)EasyRequestArgs(win, &es, NULL, NULL);
 }
 
 static int confirm_quit_with_mounts(struct Window *win, int count, const char *hotkey)
@@ -1167,6 +1220,40 @@ int run_gui(smb_config_t *cfg, mount_manager_t *mgr, const char *cfg_path)
                             refresh_min_stats(&g, 0);
                         }
                     }
+                } else if (cls == IDCMP_MENUPICK && g.menu) {
+                    UWORD mnum = code;
+                    while (mnum != MENUNULL && !done && switch_to_mode < 0) {
+                        struct MenuItem *mi = ItemAddress(g.menu, mnum);
+                        if (!mi) break;
+                        ULONG mid = (ULONG)GTMENUITEM_USERDATA(mi);
+                        mnum = mi->NextSelect;
+
+                        if (mid == MID_ABOUT) {
+                            show_about_requester(g.win);
+                        } else if (mid == MID_HIDE) {
+                            if (!g.minimized) save_fields_to_selected(&g);
+                            if (g_cx_broker && cx_set_hotkey_filter(g.cfg->hotkey) == 0) {
+                                switch_to_mode = 2;
+                            } else if (!g.minimized) {
+                                set_status(&g, "Invalid hotkey (example: ctrl alt s)");
+                            }
+                        } else if (mid == MID_QUIT) {
+                            if (!g.minimized) save_fields_to_selected(&g);
+                            int mc = mount_mgr_count(g.mgr);
+                            if (mc == 0) {
+                                done = 1;
+                            } else {
+                                int ans = confirm_quit_with_mounts(g.win, mc, g.cfg->hotkey);
+                                if (g_cx_broker) {
+                                    if (ans == 1) switch_to_mode = 2;
+                                    else if (ans == 2) done = 1;
+                                } else if (ans == 1) {
+                                    done = 1;
+                                }
+                            }
+                        }
+                    }
+                    if (switch_to_mode >= 0) break;
                 } else if (cls == IDCMP_CLOSEWINDOW) {
                     if (!g.minimized) save_fields_to_selected(&g);
                     int mc = mount_mgr_count(g.mgr);

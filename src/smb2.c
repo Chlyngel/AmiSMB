@@ -554,7 +554,9 @@ int smb2_open(smb2_client_t *c, const char *path,
     }
     if (open_flags & SMB2_OPEN_DIR) {
         opts |= FILE_DIRECTORY_FILE;
-    } else if (disposition == SMB2_DISP_CREATE || disposition == SMB2_DISP_OVERWRITE_IF) {
+    } else if ((open_flags & SMB2_OPEN_FILE) ||
+               disposition == SMB2_DISP_CREATE ||
+               disposition == SMB2_DISP_OVERWRITE_IF) {
         opts |= FILE_NON_DIRECTORY_FILE;
     }
 

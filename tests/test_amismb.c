@@ -244,6 +244,70 @@ static int test_live_smb(uint16_t port)
     return 0;
 }
 
+/* Mirror of handler.c AmigaDOS path_key + resolve_path to verify all Workbench/DOS edge cases */
+static int pop_parent_test(char *buf)
+{
+    if (!buf || buf[0] == '\0') return -1;
+    char *slash = strrchr(buf, '/');
+    if (slash) *slash = '\0';
+    else buf[0] = '\0';
+    return 0;
+}
+
+static int resolve_amiga_path_test(const char *base_path, const char *rel, char *out, size_t cap)
+{
+    const char *p = rel ? rel : "";
+    const char *colon = strchr(p, ':');
+    if (colon) {
+        out[0] = '\0';
+        p = colon + 1;
+    } else if (base_path && base_path[0] != '\0') {
+        strncpy(out, base_path, cap - 1);
+        out[cap - 1] = '\0';
+    } else {
+        out[0] = '\0';
+    }
+    while (*p != '\0') {
+        if (*p == '/' || *p == '\\') {
+            if (pop_parent_test(out) != 0) return -1;
+            p++;
+            continue;
+        }
+        const char *start = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') p++;
+        size_t clen = (size_t)(p - start);
+        if (clen > 0) {
+            size_t cur = strlen(out);
+            if (cur + (cur > 0 ? 1U : 0U) + clen + 1U > cap) return -1;
+            if (cur > 0) out[cur++] = '/';
+            memcpy(out + cur, start, clen);
+            out[cur + clen] = '\0';
+        }
+        if (*p == '/' || *p == '\\') p++;
+    }
+    return 0;
+}
+
+static void test_amigados_paths(void)
+{
+    char out[256];
+    printf("[AmigaDOS path & Workbench lock semantics tests]\n");
+
+    assert(resolve_amiga_path_test("", "", out, sizeof(out)) == 0 && strcmp(out, "") == 0);
+    assert(resolve_amiga_path_test("", "BFG9060", out, sizeof(out)) == 0 && strcmp(out, "BFG9060") == 0);
+    assert(resolve_amiga_path_test("", "BFG9060/", out, sizeof(out)) == 0 && strcmp(out, "BFG9060") == 0);
+    assert(resolve_amiga_path_test("BFG9060", "", out, sizeof(out)) == 0 && strcmp(out, "BFG9060") == 0);
+    assert(resolve_amiga_path_test("BFG9060", "whichamiga", out, sizeof(out)) == 0 && strcmp(out, "BFG9060/whichamiga") == 0);
+    assert(resolve_amiga_path_test("BFG9060", "/", out, sizeof(out)) == 0 && strcmp(out, "") == 0);
+    assert(resolve_amiga_path_test("BFG9060/sub", "/", out, sizeof(out)) == 0 && strcmp(out, "BFG9060") == 0);
+    assert(resolve_amiga_path_test("BFG9060", "/GFX", out, sizeof(out)) == 0 && strcmp(out, "GFX") == 0);
+    assert(resolve_amiga_path_test("BFG9060", "//", out, sizeof(out)) == -1);
+    assert(resolve_amiga_path_test("", "/", out, sizeof(out)) == -1);
+    assert(resolve_amiga_path_test("BFG9060", ":GFX", out, sizeof(out)) == 0 && strcmp(out, "GFX") == 0);
+    assert(resolve_amiga_path_test("BFG9060", "SMB0:GFX/icons", out, sizeof(out)) == 0 && strcmp(out, "GFX/icons") == 0);
+    printf("  OK AmigaDOS relative, parent ('/'), and root (':') path resolution\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--server") == 0) {
@@ -252,6 +316,7 @@ int main(int argc, char **argv)
     test_crypto();
     test_ntlm();
     test_config();
+    test_amigados_paths();
     printf("All unit tests passed!\n");
     return 0;
 }

@@ -1,4 +1,4 @@
-# AmiSMB 1.1
+# AmiSMB 1.2
 
 A standalone **Motorola 68000 AmigaOS 2.04+ SMB 2/3 Share Mounter** (`-noixemul`) with a native **Workbench GadTools GUI**, **live minimized connection telemetry**, **AmigaShell CLI**, and an **embedded AmigaDOS filesystem handler** — no separate `L:` handler file or external crypto library required.
 

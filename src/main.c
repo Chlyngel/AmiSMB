@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char *VERSTRING = "$VER: AmiSMB 1.1 (28.12.2026) SMB 2/3 Share Mounter";
+static const char *VERSTRING = "$VER: AmiSMB 1.2 (28.12.2026) SMB 2/3 Share Mounter";
 
 /* Reserve a generous stack for SMB2/3 crypto and NTLMv2 auth */
 long __stack = 32768;

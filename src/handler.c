@@ -131,38 +131,85 @@ static uint64_t datestamp_to_unix(const struct DateStamp *ds)
            (uint64_t)(ds->ds_Tick / TICKS_PER_SECOND);
 }
 
-/* Combine base lock path and AmigaOS relative path (strip leading "DEV:" if present) */
-static void resolve_path(const smb_lock_t *base, const char *rel, char *out, size_t cap)
+/* Case-insensitive 31-bit non-zero FNV-1a key for FileLock.fl_Key and fib_DiskKey */
+static LONG path_key(const char *path)
 {
-    char tmp[512];
-    const char *p = rel ? rel : "";
-    const char *colon = strchr(p, ':');
-    if (colon) p = colon + 1;
-
-    while (*p == '/' || *p == '\\') p++;
-
-    if (!base || base->path[0] == '\0' || strchr(rel ? rel : "", ':') != NULL) {
-        copy_str(tmp, sizeof(tmp), p);
-    } else if (p[0] == '\0') {
-        copy_str(tmp, sizeof(tmp), base->path);
-    } else {
-        snprintf(tmp, sizeof(tmp), "%s/%s", base->path, p);
+    uint32_t h = 2166136261U;
+    const unsigned char *p = (const unsigned char *)(path ? path : "");
+    if (*p == '\0') return 1L;
+    while (*p) {
+        unsigned char c = (unsigned char)tolower(*p++);
+        if (c == '\\') c = '/';
+        h ^= (uint32_t)c;
+        h *= 16777619U;
     }
-
-    /* Collapse slashes and strip trailing slash */
-    size_t j = 0;
-    size_t i;
-    for (i = 0; tmp[i] && j + 1 < cap; i++) {
-        char ch = tmp[i];
-        if (ch == '\\') ch = '/';
-        if (ch == '/' && j > 0 && out[j - 1] == '/') continue;
-        out[j++] = ch;
-    }
-    while (j > 0 && out[j - 1] == '/') j--;
-    out[j] = '\0';
+    LONG k = (LONG)(h & 0x7FFFFFFFU);
+    return (k == 0 || k == 1) ? 2L : k;
 }
 
-static void fill_fib(struct FileInfoBlock *fib, const smb2_stat_t *st, const char *vol_name)
+/* Pop last path component in-place; returns 0 on success, -1 if already at root */
+static int pop_parent_inplace(char *buf)
+{
+    if (!buf || buf[0] == '\0') return -1;
+    char *slash = strrchr(buf, '/');
+    if (slash) *slash = '\0';
+    else buf[0] = '\0';
+    return 0;
+}
+
+/* Combine base lock path and AmigaOS relative path using AmigaDOS '/' (parent) and ':' (root) rules.
+ * Returns 0 on success, -1 if relative '/' attempts to traverse above volume root.
+ */
+static int resolve_path(const smb_lock_t *base, const char *rel, char *out, size_t cap)
+{
+    const char *p = rel ? rel : "";
+    const char *colon = strchr(p, ':');
+
+    if (!out || cap == 0) return -1;
+
+    if (colon) {
+        out[0] = '\0';
+        p = colon + 1;
+    } else if (base && base->path[0] != '\0') {
+        copy_str(out, cap, base->path);
+    } else {
+        out[0] = '\0';
+    }
+
+    while (*p != '\0') {
+        if (*p == '/' || *p == '\\') {
+            /* In AmigaDOS, a leading '/' (or consecutive '//') steps to the parent directory */
+            if (pop_parent_inplace(out) != 0) {
+                return -1;
+            }
+            p++;
+            continue;
+        }
+
+        /* Extract next path component */
+        const char *start = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            p++;
+        }
+        size_t clen = (size_t)(p - start);
+        if (clen > 0) {
+            size_t cur = strlen(out);
+            size_t need = cur + (cur > 0 ? 1U : 0U) + clen;
+            if (need + 1U > cap) return -1;
+            if (cur > 0) out[cur++] = '/';
+            memcpy(out + cur, start, clen);
+            out[cur + clen] = '\0';
+        }
+        /* Consume a single component separator '/' (a second '/' in a row will pop parent on next loop) */
+        if (*p == '/' || *p == '\\') {
+            p++;
+        }
+    }
+    return 0;
+}
+
+static void fill_fib(struct FileInfoBlock *fib, const smb2_stat_t *st,
+                     const char *full_path, const char *vol_name, int mount_ro)
 {
     memset(fib, 0, sizeof(*fib));
     const char *name = (st->name[0] != '\0') ? st->name : vol_name;
@@ -183,8 +230,8 @@ static void fill_fib(struct FileInfoBlock *fib, const smb2_stat_t *st, const cha
         fib->fib_Size = (LONG)(st->size > 0x7FFFFFFFULL ? 0x7FFFFFFFL : (LONG)st->size);
         fib->fib_NumBlocks = (LONG)((st->size + 511ULL) / 512ULL);
     }
-    fib->fib_DiskKey = 1;
-    fib->fib_Protection = (st->attributes & SMB2_FILE_ATTR_READONLY) ?
+    fib->fib_DiskKey = path_key(full_path);
+    fib->fib_Protection = ((st->attributes & SMB2_FILE_ATTR_READONLY) || mount_ro) ?
                           (FIBF_WRITE | FIBF_DELETE) : 0;
     unix_to_datestamp(st->last_write_unix, &fib->fib_Date);
 }
@@ -220,10 +267,11 @@ static smb_lock_t *alloc_lock(handler_state_t *h, const char *path, int is_dir, 
     if (!lk) return NULL;
     copy_str(lk->path, sizeof(lk->path), path);
     lk->is_dir = is_dir;
-    lk->fl.fl_Access = access;
+    lk->fl.fl_Access = (access == EXCLUSIVE_LOCK && !is_dir && !h->cfg.read_only) ?
+                       EXCLUSIVE_LOCK : SHARED_LOCK;
     lk->fl.fl_Task = h->port;
     lk->fl.fl_Volume = MKBADDR(h->vol_entry);
-    lk->fl.fl_Key = (LONG)(uintptr_t)lk;
+    lk->fl.fl_Key = path_key(path);
 
     lk->next = h->locks;
     if (h->locks) h->locks->prev = lk;
@@ -319,7 +367,10 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
         case ACTION_LOCATE_OBJECT: {
             smb_lock_t *base = (smb_lock_t *)BADDR(pkt->dp_Arg1);
             bstr_to_cstr((BSTR)pkt->dp_Arg2, name, sizeof(name));
-            resolve_path(base, name, path, sizeof(path));
+            if (resolve_path(base, name, path, sizeof(path)) != 0) {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
 
             smb2_stat_t st;
             if (path[0] == '\0') {
@@ -348,24 +399,37 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
 
         case ACTION_COPY_DIR: {
             smb_lock_t *src = (smb_lock_t *)BADDR(pkt->dp_Arg1);
-            if (!src) {
-                reply_pkt(pkt, 0, 0);
+            const char *src_path = src ? src->path : "";
+            int src_dir = src ? src->is_dir : 1;
+            smb_lock_t *lk = alloc_lock(h, src_path, src_dir, SHARED_LOCK);
+            reply_pkt(pkt, lk ? (LONG)MKBADDR(&lk->fl) : 0, lk ? 0 : ERROR_NO_FREE_STORE);
+            break;
+        }
+
+        case ACTION_COPY_DIR_FH: {
+            smb_fh_t *fh = (smb_fh_t *)pkt->dp_Arg1;
+            if (!fh) {
+                reply_pkt(pkt, 0, ERROR_OBJECT_NOT_FOUND);
                 break;
             }
-            smb_lock_t *lk = alloc_lock(h, src->path, src->is_dir, SHARED_LOCK);
+            smb_lock_t *lk = alloc_lock(h, fh->path, 0, SHARED_LOCK);
             reply_pkt(pkt, lk ? (LONG)MKBADDR(&lk->fl) : 0, lk ? 0 : ERROR_NO_FREE_STORE);
             break;
         }
 
         case ACTION_SAME_LOCK: {
+            /* IMPORTANT: ACTION_SAME_LOCK returns DOSTRUE (-1) when locks refer to
+             * the SAME object and DOSFALSE (0) when they differ! (dos.library SameLock()
+             * translates DOSTRUE -> LOCK_SAME and DOSFALSE -> LOCK_SAME_VOLUME.)
+             */
             smb_lock_t *l1 = (smb_lock_t *)BADDR(pkt->dp_Arg1);
             smb_lock_t *l2 = (smb_lock_t *)BADDR(pkt->dp_Arg2);
-            if (!l1 || !l2) {
-                reply_pkt(pkt, LOCK_DIFFERENT, 0);
-            } else if (str_ieq(l1->path, l2->path)) {
-                reply_pkt(pkt, LOCK_SAME, 0);
+            const char *p1 = l1 ? l1->path : "";
+            const char *p2 = l2 ? l2->path : "";
+            if (str_ieq(p1, p2)) {
+                reply_pkt(pkt, DOSTRUE, 0);
             } else {
-                reply_pkt(pkt, LOCK_DIFFERENT, 0);
+                reply_pkt(pkt, DOSFALSE, 0);
             }
             break;
         }
@@ -377,13 +441,45 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
                 break;
             }
             copy_str(path, sizeof(path), lk->path);
-            char *slash = strrchr(path, '/');
-            if (slash) *slash = '\0';
-            else path[0] = '\0';
+            (void)pop_parent_inplace(path);
 
             smb_lock_t *parent = alloc_lock(h, path, 1, SHARED_LOCK);
             reply_pkt(pkt, parent ? (LONG)MKBADDR(&parent->fl) : 0,
                       parent ? 0 : ERROR_NO_FREE_STORE);
+            break;
+        }
+
+        case ACTION_PARENT_FH: {
+            smb_fh_t *fh = (smb_fh_t *)pkt->dp_Arg1;
+            if (!fh) {
+                reply_pkt(pkt, 0, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
+            copy_str(path, sizeof(path), fh->path);
+            (void)pop_parent_inplace(path);
+            smb_lock_t *parent = alloc_lock(h, path, 1, SHARED_LOCK);
+            reply_pkt(pkt, parent ? (LONG)MKBADDR(&parent->fl) : 0,
+                      parent ? 0 : ERROR_NO_FREE_STORE);
+            break;
+        }
+
+        case ACTION_CHANGE_MODE: {
+            LONG type = pkt->dp_Arg1;
+            LONG new_mode = pkt->dp_Arg3;
+            if (type == CHANGE_LOCK) {
+                smb_lock_t *lk = (smb_lock_t *)BADDR(pkt->dp_Arg2);
+                if (!lk) {
+                    reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                    break;
+                }
+                lk->fl.fl_Access = (new_mode == EXCLUSIVE_LOCK && !lk->is_dir && !h->cfg.read_only) ?
+                                   EXCLUSIVE_LOCK : SHARED_LOCK;
+                reply_pkt(pkt, DOSTRUE, 0);
+            } else if (type == CHANGE_FH) {
+                reply_pkt(pkt, DOSTRUE, 0);
+            } else {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_WRONG_TYPE);
+            }
             break;
         }
 
@@ -399,7 +495,7 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
                 memset(&st, 0, sizeof(st));
                 st.is_dir = 1;
                 copy_str(st.name, sizeof(st.name), h->cfg.volume);
-                fill_fib(fib, &st, h->cfg.volume);
+                fill_fib(fib, &st, "", h->cfg.volume, h->cfg.read_only);
                 fib->fib_DirEntryType = ST_ROOT;
                 fib->fib_EntryType = ST_ROOT;
             } else {
@@ -407,7 +503,7 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
                     reply_pkt(pkt, DOSFALSE, map_smb_err_to_dos(h->smb->last_status));
                     break;
                 }
-                fill_fib(fib, &st, h->cfg.volume);
+                fill_fib(fib, &st, lk->path, h->cfg.volume, h->cfg.read_only);
             }
             if (lk) free_lock_dir_cache(lk);
             reply_pkt(pkt, DOSTRUE, 0);
@@ -432,7 +528,14 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
                 reply_pkt(pkt, DOSFALSE, ERROR_NO_MORE_ENTRIES);
                 break;
             }
-            fill_fib(fib, &lk->dir_entries[lk->dir_idx++], h->cfg.volume);
+            const smb2_stat_t *ent = &lk->dir_entries[lk->dir_idx++];
+            char ent_path[770];
+            if (lk->path[0] != '\0') {
+                snprintf(ent_path, sizeof(ent_path), "%s/%s", lk->path, ent->name);
+            } else {
+                copy_str(ent_path, sizeof(ent_path), ent->name);
+            }
+            fill_fib(fib, ent, ent_path, h->cfg.volume, h->cfg.read_only);
             reply_pkt(pkt, DOSTRUE, 0);
             break;
         }
@@ -450,7 +553,56 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
                 break;
             }
             st.size = fh->size;
-            fill_fib(fib, &st, h->cfg.volume);
+            fill_fib(fib, &st, fh->path, h->cfg.volume, h->cfg.read_only);
+            reply_pkt(pkt, DOSTRUE, 0);
+            break;
+        }
+
+        case ACTION_FH_FROM_LOCK: {
+            struct FileHandle *afh = (struct FileHandle *)BADDR(pkt->dp_Arg1);
+            smb_lock_t *lk = (smb_lock_t *)BADDR(pkt->dp_Arg2);
+            if (!afh || !lk) {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
+            if (lk->is_dir || lk->path[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_WRONG_TYPE);
+                break;
+            }
+            uint32_t open_flags = SMB2_OPEN_READ | SMB2_OPEN_FILE;
+            if (lk->fl.fl_Access == EXCLUSIVE_LOCK && !h->cfg.read_only) {
+                open_flags |= SMB2_OPEN_WRITE;
+            }
+            smb2_fid_t fid;
+            smb2_stat_t st;
+            if (smb2_open(h->smb, lk->path, open_flags, SMB2_DISP_OPEN, &fid, &st) != 0) {
+                reply_pkt(pkt, DOSFALSE, map_smb_err_to_dos(h->smb->last_status));
+                break;
+            }
+            if (st.is_dir) {
+                smb2_close(h->smb, &fid);
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_WRONG_TYPE);
+                break;
+            }
+            smb_fh_t *fh = (smb_fh_t *)AllocVec(sizeof(smb_fh_t), MEMF_PUBLIC | MEMF_CLEAR);
+            if (!fh) {
+                smb2_close(h->smb, &fid);
+                reply_pkt(pkt, DOSFALSE, ERROR_NO_FREE_STORE);
+                break;
+            }
+            fh->fid = fid;
+            copy_str(fh->path, sizeof(fh->path), lk->path);
+            fh->offset = 0;
+            fh->size = st.size;
+            fh->is_read = 1;
+            fh->is_write = (open_flags & SMB2_OPEN_WRITE) ? 1 : 0;
+
+            /* OpenFromLock consumes the supplied FileLock on success */
+            free_lock(h, lk);
+
+            afh->fh_Arg1 = (LONG)(uintptr_t)fh;
+            afh->fh_Port = (struct MsgPort *)DOSFALSE;
+            h->open_files++;
             reply_pkt(pkt, DOSTRUE, 0);
             break;
         }
@@ -461,15 +613,18 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
             struct FileHandle *afh = (struct FileHandle *)BADDR(pkt->dp_Arg1);
             smb_lock_t *base = (smb_lock_t *)BADDR(pkt->dp_Arg2);
             bstr_to_cstr((BSTR)pkt->dp_Arg3, name, sizeof(name));
-            resolve_path(base, name, path, sizeof(path));
+            if (resolve_path(base, name, path, sizeof(path)) != 0 || path[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
 
-            uint32_t open_flags = SMB2_OPEN_READ;
+            uint32_t open_flags = SMB2_OPEN_READ | SMB2_OPEN_FILE;
             uint32_t disp = SMB2_DISP_OPEN;
             if (pkt->dp_Type == ACTION_FINDOUTPUT) {
-                open_flags = SMB2_OPEN_READ | SMB2_OPEN_WRITE;
+                open_flags = SMB2_OPEN_READ | SMB2_OPEN_WRITE | SMB2_OPEN_FILE;
                 disp = SMB2_DISP_OVERWRITE_IF;
             } else if (pkt->dp_Type == ACTION_FINDUPDATE) {
-                open_flags = SMB2_OPEN_READ | SMB2_OPEN_WRITE;
+                open_flags = SMB2_OPEN_READ | SMB2_OPEN_WRITE | SMB2_OPEN_FILE;
                 disp = SMB2_DISP_OPEN_IF;
             }
 
@@ -482,6 +637,11 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
             smb2_stat_t st;
             if (smb2_open(h->smb, path, open_flags, disp, &fid, &st) != 0) {
                 reply_pkt(pkt, DOSFALSE, map_smb_err_to_dos(h->smb->last_status));
+                break;
+            }
+            if (st.is_dir) {
+                smb2_close(h->smb, &fid);
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_WRONG_TYPE);
                 break;
             }
 
@@ -626,7 +786,10 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
         case ACTION_CREATE_DIR: {
             smb_lock_t *base = (smb_lock_t *)BADDR(pkt->dp_Arg1);
             bstr_to_cstr((BSTR)pkt->dp_Arg2, name, sizeof(name));
-            resolve_path(base, name, path, sizeof(path));
+            if (resolve_path(base, name, path, sizeof(path)) != 0 || path[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
             if (h->cfg.read_only) {
                 reply_pkt(pkt, DOSFALSE, ERROR_WRITE_PROTECTED);
                 break;
@@ -644,7 +807,10 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
         case ACTION_DELETE_OBJECT: {
             smb_lock_t *base = (smb_lock_t *)BADDR(pkt->dp_Arg1);
             bstr_to_cstr((BSTR)pkt->dp_Arg2, name, sizeof(name));
-            resolve_path(base, name, path, sizeof(path));
+            if (resolve_path(base, name, path, sizeof(path)) != 0 || path[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
             if (h->cfg.read_only) {
                 reply_pkt(pkt, DOSFALSE, ERROR_WRITE_PROTECTED);
                 break;
@@ -660,11 +826,17 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
         case ACTION_RENAME_OBJECT: {
             smb_lock_t *base1 = (smb_lock_t *)BADDR(pkt->dp_Arg1);
             bstr_to_cstr((BSTR)pkt->dp_Arg2, name, sizeof(name));
-            resolve_path(base1, name, path, sizeof(path));
+            if (resolve_path(base1, name, path, sizeof(path)) != 0 || path[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
 
             smb_lock_t *base2 = (smb_lock_t *)BADDR(pkt->dp_Arg3);
             bstr_to_cstr((BSTR)pkt->dp_Arg4, name, sizeof(name));
-            resolve_path(base2, name, path2, sizeof(path2));
+            if (resolve_path(base2, name, path2, sizeof(path2)) != 0 || path2[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
 
             if (h->cfg.read_only) {
                 reply_pkt(pkt, DOSFALSE, ERROR_WRITE_PROTECTED);
@@ -678,10 +850,24 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
             break;
         }
 
+        case ACTION_SET_COMMENT: {
+            /* Remote SMB shares do not natively store Amiga filenotes; succeed silently
+             * so Workbench drag-and-drop and Copy CLONE do not fail on filenotes. */
+            if (h->cfg.read_only) {
+                reply_pkt(pkt, DOSFALSE, ERROR_WRITE_PROTECTED);
+            } else {
+                reply_pkt(pkt, DOSTRUE, 0);
+            }
+            break;
+        }
+
         case ACTION_SET_PROTECT: {
             smb_lock_t *base = (smb_lock_t *)BADDR(pkt->dp_Arg2);
             bstr_to_cstr((BSTR)pkt->dp_Arg3, name, sizeof(name));
-            resolve_path(base, name, path, sizeof(path));
+            if (resolve_path(base, name, path, sizeof(path)) != 0 || path[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
             ULONG prot = (ULONG)pkt->dp_Arg4;
             uint32_t attrs = (prot & FIBF_WRITE) ? SMB2_FILE_ATTR_READONLY : SMB2_FILE_ATTR_NORMAL;
             if (smb2_set_basic_info(h->smb, path, 0, attrs) != 0) {
@@ -695,7 +881,10 @@ static void handle_packet(handler_state_t *h, struct DosPacket *pkt)
         case ACTION_SET_DATE: {
             smb_lock_t *base = (smb_lock_t *)BADDR(pkt->dp_Arg2);
             bstr_to_cstr((BSTR)pkt->dp_Arg3, name, sizeof(name));
-            resolve_path(base, name, path, sizeof(path));
+            if (resolve_path(base, name, path, sizeof(path)) != 0 || path[0] == '\0') {
+                reply_pkt(pkt, DOSFALSE, ERROR_OBJECT_NOT_FOUND);
+                break;
+            }
             struct DateStamp *ds = (struct DateStamp *)pkt->dp_Arg4;
             if (!ds || smb2_set_basic_info(h->smb, path, datestamp_to_unix(ds), 0) != 0) {
                 reply_pkt(pkt, DOSFALSE, map_smb_err_to_dos(h->smb->last_status));
@@ -808,8 +997,23 @@ static void smb_handler_proc(void)
     DateStamp(&dl_vol->dol_misc.dol_volume.dol_VolumeDate);
 
     LockDosList(LDF_WRITE | LDF_DEVICES | LDF_VOLUMES);
-    AddDosEntry(dl_dev);
-    AddDosEntry(dl_vol);
+    LONG added_dev = AddDosEntry(dl_dev);
+    LONG added_vol = added_dev ? AddDosEntry(dl_vol) : DOSFALSE;
+    if (!added_dev || !added_vol) {
+        if (added_dev) RemDosEntry(dl_dev);
+        UnLockDosList(LDF_WRITE | LDF_DEVICES | LDF_VOLUMES);
+        FreeDosEntry(dl_dev);
+        FreeDosEntry(dl_vol);
+        smb2_disconnect(h->smb);
+        FreeVec(h->smb);
+        net_close_ctx(h->net);
+        if (h->stats) FreeVec(h->stats);
+        FreeVec(h);
+        st->ok = 0;
+        copy_str(st->error, sizeof(st->error), "Device/Volume name conflict in DosList");
+        PutMsg(reply, &st->msg);
+        return;
+    }
     UnLockDosList(LDF_WRITE | LDF_DEVICES | LDF_VOLUMES);
 
     h->dev_entry = dl_dev;

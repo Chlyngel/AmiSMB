@@ -47,6 +47,7 @@
 #define SMB2_OPEN_DIR             0x04U
 #define SMB2_OPEN_DELETE_ON_CLOSE 0x08U
 #define SMB2_OPEN_DELETE_ACCESS   0x10U
+#define SMB2_OPEN_FILE            0x20U
 
 /* Buffer capacity for a single SMB2 packet (header + payload) */
 #define SMB2_MAX_PACKET_SIZE (65536U + 4096U)
