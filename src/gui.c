@@ -57,7 +57,13 @@ enum {
 };
 
 #define EVT_HOTKEY 1L
-#define AMISMB_VERSION_STR "1.2"
+#define AMISMB_VERSION_STR "1.3"
+#define AMISMB_CTRL_PORT_NAME "AmiSMB.ctrl"
+
+typedef struct {
+    struct Message msg;
+    LONG cmd;
+} amismb_ipc_msg_t;
 
 enum {
     MID_ABOUT = 1,
@@ -76,6 +82,7 @@ static struct NewMenu g_newmenu[] = {
 
 extern struct Library *CxBase;
 static struct MsgPort *g_cx_port = NULL;
+static struct MsgPort *g_ctrl_port = NULL;
 static CxObj *g_cx_broker = NULL;
 static CxObj *g_cx_filter = NULL;
 
@@ -175,12 +182,60 @@ static int cx_set_hotkey_filter(const char *hk)
     return (CxObjError(g_cx_filter) == 0) ? 0 : -1;
 }
 
+int gui_send_ipc(int cmd)
+{
+    struct MsgPort *reply = CreateMsgPort();
+    struct MsgPort *target;
+    amismb_ipc_msg_t m;
+
+    if (!reply) return -1;
+    memset(&m, 0, sizeof(m));
+    m.msg.mn_Length = sizeof(m);
+    m.msg.mn_ReplyPort = reply;
+    m.cmd = (LONG)cmd;
+
+    Forbid();
+    target = FindPort((CONST_STRPTR)AMISMB_CTRL_PORT_NAME);
+    if (target) {
+        PutMsg(target, &m.msg);
+    }
+    Permit();
+
+    if (!target) {
+        DeleteMsgPort(reply);
+        return -1;
+    }
+
+    WaitPort(reply);
+    (void)GetMsg(reply);
+    DeleteMsgPort(reply);
+    return 0;
+}
+
 int gui_cx_init(const char *hotkey, int *is_duplicate)
 {
     struct NewBroker nb;
     LONG err = 0;
 
     if (is_duplicate) *is_duplicate = 0;
+
+    /* Check our named IPC port first to avoid duplicate instances even if CxBase is absent */
+    Forbid();
+    if (FindPort((CONST_STRPTR)AMISMB_CTRL_PORT_NAME) != NULL) {
+        Permit();
+        (void)gui_send_ipc(AMISMB_IPC_SHOW);
+        if (is_duplicate) *is_duplicate = 1;
+        return -1;
+    }
+    Permit();
+
+    g_ctrl_port = CreateMsgPort();
+    if (g_ctrl_port) {
+        g_ctrl_port->mp_Node.ln_Name = (char *)AMISMB_CTRL_PORT_NAME;
+        g_ctrl_port->mp_Node.ln_Pri = 0;
+        AddPort(g_ctrl_port);
+    }
+
     if (!CxBase) return -1;
 
     g_cx_port = CreateMsgPort();
@@ -189,7 +244,7 @@ int gui_cx_init(const char *hotkey, int *is_duplicate)
     memset(&nb, 0, sizeof(nb));
     nb.nb_Version = NB_VERSION;
     nb.nb_Name = (STRPTR)"AmiSMB";
-    nb.nb_Title = (STRPTR)"AmiSMB 1.2";
+    nb.nb_Title = (STRPTR)"AmiSMB " AMISMB_VERSION_STR;
     nb.nb_Descr = (STRPTR)"SMB 2/3 Share Mounter";
     nb.nb_Unique = NBU_UNIQUE | NBU_NOTIFY;
     nb.nb_Flags = COF_SHOW_HIDE;
@@ -200,6 +255,11 @@ int gui_cx_init(const char *hotkey, int *is_duplicate)
     if (!g_cx_broker) {
         DeleteMsgPort(g_cx_port);
         g_cx_port = NULL;
+        if (g_ctrl_port) {
+            RemPort(g_ctrl_port);
+            DeleteMsgPort(g_ctrl_port);
+            g_ctrl_port = NULL;
+        }
         if (err == CBERR_DUP && is_duplicate) {
             *is_duplicate = 1;
         }
@@ -216,6 +276,15 @@ int gui_cx_init(const char *hotkey, int *is_duplicate)
 
 void gui_cx_cleanup(void)
 {
+    if (g_ctrl_port) {
+        RemPort(g_ctrl_port);
+        struct Message *cm;
+        while ((cm = GetMsg(g_ctrl_port)) != NULL) {
+            ReplyMsg(cm);
+        }
+        DeleteMsgPort(g_ctrl_port);
+        g_ctrl_port = NULL;
+    }
     if (CxBase && g_cx_broker) {
         DeleteCxObjAll(g_cx_broker);
         g_cx_broker = NULL;
@@ -1121,7 +1190,7 @@ static int confirm_quit_with_mounts(struct Window *win, int count, const char *h
     return EasyRequestArgs(win, &es, NULL, NULL);
 }
 
-int run_gui(smb_config_t *cfg, mount_manager_t *mgr, const char *cfg_path)
+int run_gui(smb_config_t *cfg, mount_manager_t *mgr, const char *cfg_path, int start_hidden)
 {
     static gui_ctx_t g;
     int done = 0;
@@ -1137,20 +1206,47 @@ int run_gui(smb_config_t *cfg, mount_manager_t *mgr, const char *cfg_path)
              "Ready - Hide/Show Hotkey: %s",
              cfg->hotkey[0] ? cfg->hotkey : AMISMB_DEFAULT_HOTKEY);
 
-    /* Always start unhidden so the GUI and configured hotkey are visible */
-    if (open_mode_window(&g, 0) != 0) {
-        return 20;
+    /* Start unhidden by default; only start hidden if CLI HIDE was passed */
+    if (!(start_hidden && (g_cx_broker != NULL || g_ctrl_port != NULL))) {
+        if (open_mode_window(&g, 0) != 0) {
+            return 20;
+        }
     }
 
     while (!done) {
         int switch_to_mode = -1; /* -1 = none, 0 = full, 1 = min, 2 = hide */
         ULONG cx_sig = g_cx_port ? (1UL << g_cx_port->mp_SigBit) : 0UL;
+        ULONG ctrl_sig = g_ctrl_port ? (1UL << g_ctrl_port->mp_SigBit) : 0UL;
         ULONG win_sig = g.win ? (1UL << g.win->UserPort->mp_SigBit) : 0UL;
-        ULONG sigs = Wait(cx_sig | win_sig | SIGBREAKF_CTRL_C);
+        ULONG sigs = Wait(cx_sig | ctrl_sig | win_sig | SIGBREAKF_CTRL_C);
 
         if (sigs & SIGBREAKF_CTRL_C) {
             done = 1;
             break;
+        }
+
+        if ((sigs & ctrl_sig) && g_ctrl_port) {
+            amismb_ipc_msg_t *imsg;
+            while ((imsg = (amismb_ipc_msg_t *)GetMsg(g_ctrl_port)) != NULL) {
+                LONG icmd = imsg->cmd;
+                ReplyMsg(&imsg->msg);
+                if (icmd == AMISMB_IPC_HIDE) {
+                    if (g.win) {
+                        if (!g.minimized) save_fields_to_selected(&g);
+                        switch_to_mode = 2;
+                    }
+                } else if (icmd == AMISMB_IPC_SHOW) {
+                    if (g.win) {
+                        ScreenToFront(g.scr);
+                        WindowToFront(g.win);
+                        ActivateWindow(g.win);
+                    } else {
+                        switch_to_mode = g.minimized ? 1 : 0;
+                    }
+                } else if (icmd == AMISMB_IPC_QUIT) {
+                    done = 1;
+                }
+            }
         }
 
         if ((sigs & cx_sig) && g_cx_port && CxBase) {

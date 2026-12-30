@@ -1,4 +1,4 @@
-# AmiSMB 1.2
+# AmiSMB 1.3
 
 A standalone **Motorola 68000 AmigaOS 2.04+ SMB 2/3 Share Mounter** (`-noixemul`) with a native **Workbench GadTools GUI**, **live minimized connection telemetry**, **AmigaShell CLI**, and an **embedded AmigaDOS filesystem handler** — no separate `L:` handler file or external crypto library required.
 
@@ -43,6 +43,11 @@ Double-click **`AmiSMB`** on Workbench (or run `AmiSMB` from Shell):
 
 ```text
 AmiSMB                              Open GadTools GUI (and auto-mount shares)
+AmiSMB HIDE                         Start hidden (or hide an already-running AmiSMB window)
+Run >NIL: AmiSMB HIDE               Background startup in S:User-Startup (summon with hotkey)
+AmiSMB SHOW                         Pop up an already-running hidden AmiSMB window
+AmiSMB QUIT                         Cleanly unmount all shares and exit running AmiSMB
+AmiSMB HOTKEY="ctrl alt s"          Override the global hide/show hotkey
 AmiSMB LIST                         List configured shares from ENVARC:AmiSMB.cfg
 AmiSMB CONFIG=S:AmiSMB.cfg LIST     Use a custom configuration file path
 AmiSMB TEST=SMB0                    Test SMB 2/3 connection for a configured share

@@ -2,7 +2,7 @@ Short:        Standalone SMB 2/3 share mounter
 Author:       christian.lyng@gmail.com (Christian Lyng)
 Uploader:     christian.lyng@gmail.com (Christian Lyng)
 Type:         comm/net
-Version:      1.2
+Version:      1.3
 Architecture: m68k-amigaos >= 2.0.4
 Distribution: Aminet
 URL:          https://github.com/Chlyngel/AmiSMB
@@ -62,7 +62,10 @@ Usage
     AmiSMB LIST
     AmiSMB CONFIG=S:AmiSMB.cfg LIST
     AmiSMB TEST=SMB0
-    AmiSMB HOTKEY="ctrl alt s"
+    AmiSMB HIDE
+    Run >NIL: AmiSMB HIDE HOTKEY="ctrl alt s"
+    AmiSMB SHOW
+    AmiSMB QUIT
 
 Configuration Note
 ------------------

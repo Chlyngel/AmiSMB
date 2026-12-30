@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char *VERSTRING = "$VER: AmiSMB 1.2 (28.12.2026) SMB 2/3 Share Mounter";
+static const char *VERSTRING = "$VER: AmiSMB 1.3 (30.12.2026) SMB 2/3 Share Mounter";
 
 /* Reserve a generous stack for SMB2/3 crypto and NTLMv2 auth */
 long __stack = 32768;
@@ -29,7 +29,11 @@ int main(int argc, char **argv)
 {
     static smb_config_t cfg;
     static mount_manager_t mgr;
+    static char cfg_path_buf[256];
     const char *cfg_path = config_default_path();
+    int cli_hide = 0;
+    int cli_show = 0;
+    int cli_quit = 0;
     int is_duplicate = 0;
     int rc = 0;
 
@@ -40,15 +44,24 @@ int main(int argc, char **argv)
     /* CLI argument parsing via ReadArgs when launched from Shell */
     if (argc > 1) {
         struct RDArgs *rda;
-        LONG args[4] = { 0, 0, 0, 0 };
-        rda = ReadArgs((CONST_STRPTR)"LIST/S,CONFIG/K,TEST/K,HOTKEY/K", args, NULL);
+        /* Indices: 0=LIST, 1=CONFIG, 2=TEST, 3=HOTKEY, 4=HIDE, 5=SHOW, 6=QUIT */
+        LONG args[7] = { 0, 0, 0, 0, 0, 0, 0 };
+        rda = ReadArgs((CONST_STRPTR)"LIST/S,CONFIG/K,TEST/K,HOTKEY/K,HIDE/S,SHOW/S,QUIT/S",
+                       args, NULL);
         if (rda) {
-            if (args[1]) cfg_path = (const char *)args[1];
+            if (args[1]) {
+                strncpy(cfg_path_buf, (const char *)args[1], sizeof(cfg_path_buf) - 1);
+                cfg_path_buf[sizeof(cfg_path_buf) - 1] = '\0';
+                cfg_path = cfg_path_buf;
+            }
             (void)config_load(&cfg, cfg_path);
             if (args[3] && ((const char *)args[3])[0] != '\0') {
                 strncpy(cfg.hotkey, (const char *)args[3], sizeof(cfg.hotkey) - 1);
                 cfg.hotkey[sizeof(cfg.hotkey) - 1] = '\0';
             }
+            cli_hide = args[4] ? 1 : 0;
+            cli_show = args[5] ? 1 : 0;
+            cli_quit = args[6] ? 1 : 0;
 
             if (args[0]) {
                 int i;
@@ -83,7 +96,7 @@ int main(int argc, char **argv)
 
             FreeArgs(rda);
         } else {
-            Printf((CONST_STRPTR)"Usage: AmiSMB [LIST] [CONFIG=file] [TEST=device] [HOTKEY=key]\n");
+            Printf((CONST_STRPTR)"Usage: AmiSMB [LIST] [CONFIG=file] [TEST=device] [HOTKEY=key] [HIDE] [SHOW] [QUIT]\n");
             return 10;
         }
     } else {
@@ -91,6 +104,24 @@ int main(int argc, char **argv)
     }
 
     (void)argv;
+
+    /* Handle CLI control of an already-running AmiSMB instance */
+    if (cli_quit) {
+        if (gui_send_ipc(AMISMB_IPC_QUIT) == 0) {
+            Printf((CONST_STRPTR)"AmiSMB: unmounting shares and quitting.\n");
+        } else {
+            Printf((CONST_STRPTR)"AmiSMB is not currently running.\n");
+        }
+        return 0;
+    }
+    if (cli_hide && gui_send_ipc(AMISMB_IPC_HIDE) == 0) {
+        Printf((CONST_STRPTR)"AmiSMB window hidden (press '%s' or run 'AmiSMB SHOW' to show).\n",
+               (ULONG)cfg.hotkey);
+        return 0;
+    }
+    if (cli_show && gui_send_ipc(AMISMB_IPC_SHOW) == 0) {
+        return 0;
+    }
 
     IntuitionBase = (struct IntuitionBase *)OpenLibrary((CONST_STRPTR)"intuition.library", 37);
     GadToolsBase = OpenLibrary((CONST_STRPTR)"gadtools.library", 37);
@@ -105,8 +136,8 @@ int main(int argc, char **argv)
         return 20;
     }
 
-    /* Register Commodities broker & global hotkey.
-     * If AmiSMB is already running hidden, NBU_NOTIFY wakes the existing window and we exit.
+    /* Register Commodities broker, IPC port & global hotkey.
+     * If AmiSMB is already running, wakes the existing window and exits.
      */
     (void)gui_cx_init(cfg.hotkey, &is_duplicate);
     if (is_duplicate) {
@@ -129,7 +160,7 @@ int main(int argc, char **argv)
         }
     }
 
-    rc = run_gui(&cfg, &mgr, cfg_path);
+    rc = run_gui(&cfg, &mgr, cfg_path, cli_hide);
 
     gui_cx_cleanup();
     if (CxBase) CloseLibrary(CxBase);
